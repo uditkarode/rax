@@ -24,15 +24,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -44,6 +48,7 @@ import de.uditkaro.rax.theme.Rax
 import de.uditkaro.rax.theme.RaxType
 import de.uditkaro.rax.ui.components.IconAction
 import io.github.xchacha20_poly1305.libghostty.compose.GhosttyTerminalState
+import kotlinx.coroutines.flow.first
 
 /**
  * A terminal screen's text box: whether it is open, and what is written in it. The screen's view model holds it, so
@@ -54,6 +59,20 @@ import io.github.xchacha20_poly1305.libghostty.compose.GhosttyTerminalState
 class TextBoxState {
     val text = TextFieldState()
     var open by mutableStateOf(false)
+        private set
+
+    /** Goes up each time the user asks for the box, so the keyboard also opens for a box that is already open. */
+    var asks by mutableIntStateOf(0)
+        private set
+
+    fun show() {
+        open = true
+        asks++
+    }
+
+    fun close() {
+        open = false
+    }
 }
 
 /**
@@ -78,7 +97,15 @@ fun TextBox(
     val c = Rax.colors
     val text = state.text
     val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { focus.requestFocus() }
+    val windowInfo = LocalWindowInfo.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(state.asks) {
+        // Android shows the keyboard only for a window that has focus, and the actions sheet's window still has it
+        // for a moment after the sheet closes. A field that has focus already does not open the keyboard by itself.
+        snapshotFlow { windowInfo.isWindowFocused }.first { it }
+        focus.requestFocus()
+        keyboard?.show()
+    }
     val canSend = enabled && terminal != null
     val send = send@{
         terminal ?: return@send

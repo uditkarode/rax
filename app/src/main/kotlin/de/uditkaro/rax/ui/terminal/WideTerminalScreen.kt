@@ -139,7 +139,7 @@ fun WideTerminalScreen(
     val terminalKeyboard = imeVisible && hasScreen && focused != null && windowFocused
     val bar = textBox.open || terminalKeyboard
     val closeTextBox: () -> Unit = {
-        textBox.open = false
+        textBox.close()
         // An open keyboard types into the terminal again, with the terminal's own input.
         if (imeVisible) terminal?.showKeyboard() else terminal?.focusTerminal()
     }
@@ -288,7 +288,7 @@ fun WideTerminalScreen(
         }
     }
 
-    PaneSheets(graph, vm, header, target, actions, onActions, onTextBox = { textBox.open = true }, onLeave = onBack)
+    PaneSheets(graph, vm, header, target, actions, onActions, onTextBox = textBox::show, onLeave = onBack)
 }
 
 /** One pane in its block. [covered] gives how many pixels of the block's bottom the keyboard covers. */

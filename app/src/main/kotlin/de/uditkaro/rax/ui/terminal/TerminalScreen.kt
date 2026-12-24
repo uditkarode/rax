@@ -184,7 +184,7 @@ fun TerminalScreen(graph: AppGraph, system: SystemActions, vm: TerminalViewModel
     }
     BackHandler(enabled = moreKeys) { moreKeys = false }
     val closeTextBox: () -> Unit = {
-        textBox.open = false
+        textBox.close()
         // An open keyboard types into the terminal again, with the terminal's own input.
         if (imeVisible) terminalState.showKeyboard() else terminalState.focusTerminal()
     }
@@ -360,7 +360,7 @@ fun TerminalScreen(graph: AppGraph, system: SystemActions, vm: TerminalViewModel
         }
     }
 
-    PaneSheets(graph, vm, header, target, actions, onActions = { actions = it }, onTextBox = { textBox.open = true }, onLeave = onBack)
+    PaneSheets(graph, vm, header, target, actions, onActions = { actions = it }, onTextBox = textBox::show, onLeave = onBack)
     TerminalDialogs(vm, terminalState, open)
 }
 
