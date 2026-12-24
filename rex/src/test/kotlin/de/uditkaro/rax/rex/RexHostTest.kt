@@ -174,12 +174,14 @@ class RexHostTest {
         host.start()
         val control = rex.nextControl()
         waitFor("minimized pane read") { it.blocks["block:m"]?.waiting != null }
+        waitUntil("waiting alert") { waitingAlerts("block:m") == 1 }
 
         rex.views["session:1"] = FakeRex.view(2, null to listOf("block:a"), "minimized" to listOf("block:m"))
         control.sessionEvent("session:1", "session_view_changed", buildJsonObject { put("revision", 2) })
         val st = waitFor("second view") { it.session("session:1")?.view?.revision == 2L }
         assertNotNull(st.blocks["block:m"]?.waiting)
-        assertEquals(1, alerts.count { it is Alert.Waiting && it.blockId == "block:m" })
+        Thread.sleep(200)
+        assertEquals(1, waitingAlerts("block:m"))
     }
 
     @Test
@@ -384,6 +386,9 @@ class RexHostTest {
                 }
             }
             waitUntil("waits saved") { memory.saved == mapOf("block:a" to mapOf("" to "T1"), "block:b" to mapOf("" to "T9")) }
+            // An alert goes out after the state that has its wait.
+            waitUntil("alert for the new wait") { seen.isNotEmpty() }
+            Thread.sleep(200)
             assertEquals(listOf("block:b"), seen.filterIsInstance<Alert.Waiting>().map { it.blockId })
         } finally {
             restarted.stop()
