@@ -5,7 +5,9 @@ import java.nio.ByteOrder
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -13,6 +15,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.takeWhile
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -77,6 +80,24 @@ class TerminalStreamTest {
         assertEquals("a new stream starts with HELLO", 0x01.toByte(), second.first.poll(10, TimeUnit.SECONDS)!![0])
         waitUntil("two streams") { events.count { it is TerminalStream.Event.Started } == 2 }
         assertEquals(2, rex.requests.count { it == "data.connect" })
+    }
+
+    @Test
+    fun aStreamThatMayNotOpenAgainStops() {
+        val mayOpen = AtomicBoolean(true)
+        rex.onData = { data ->
+            data.welcome(nonce = 5)
+            data.send("screen".toByteArray())
+            mayOpen.set(false)
+            data.ws.close(1013, "data reconnect required")
+        }
+        host.start()
+        val events = runBlocking {
+            withTimeout(10_000) { TerminalStream(host, "session:1", "block:a", mayOpen::get).events().toList() }
+        }
+        assertEquals(TerminalStream.Event.Stopped, events.last())
+        assertEquals(1, events.count { it is TerminalStream.Event.Started })
+        assertEquals(1, rex.requests.count { it == "data.connect" })
     }
 
     @Test
@@ -213,6 +234,63 @@ class TerminalStreamTest {
         control.answer(bootstrap)
         waitUntil("write") { "write" in order }
         assertEquals(listOf("bootstrap", "answered", "write"), order)
+    }
+
+    @Test
+    fun aWriteWithoutAnAnswerReplacesASilentConnectionInSeconds() {
+        host.start()
+        rex.nextControl()
+        runBlocking { withTimeout(10_000) { host.state.first { it.canCall("session:1") } } }
+        Thread.sleep(300)
+        // The network goes away without a word: nothing more comes back on this connection.
+        rex.onRequest = { _, _ -> true }
+        val dropped = AtomicInteger()
+        val typed = System.nanoTime()
+        PaneInput(host, "session:1", "block:a", scope, onDropped = { dropped.incrementAndGet() }).send("x".toByteArray())
+        rex.nextControl()
+        val ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - typed)
+        // 2 s before the check and 5 s for its answer, where the client's own check waits for 25 s of quiet.
+        assertTrue("replaced after $ms ms", ms in 6_500..15_000)
+        // The write may have reached the pane, so it is not reported as dropped.
+        Thread.sleep(300)
+        assertEquals(0, dropped.get())
+    }
+
+    @Test
+    fun aSlowWriteKeepsAConnectionThatAnswers() {
+        val writes = AtomicInteger()
+        rex.onRequest = { control, r ->
+            if (r.method == "$TERMINAL.write") {
+                writes.incrementAndGet()
+                thread {
+                    Thread.sleep(3_000)
+                    control.reply(r, buildJsonObject { put("bytes_written", 1) })
+                }
+                true
+            } else {
+                false
+            }
+        }
+        host.start()
+        runBlocking { withTimeout(10_000) { host.state.first { it.ready } } }
+        PaneInput(host, "session:1", "block:a", scope).send("x".toByteArray())
+        waitUntil("write") { writes.get() == 1 }
+        waitUntil("check") { "server.whoami" in rex.requests }
+        Thread.sleep(3_500)
+        assertEquals(1, rex.controlAttempts.get())
+    }
+
+    @Test
+    fun aLargePasteThatTakesLongIsNotChecked() {
+        val writes = AtomicInteger()
+        // The paste is still on its way, so nothing is answered yet.
+        rex.onRequest = { _, r -> (r.method == "$TERMINAL.write").also { if (it) writes.incrementAndGet() } }
+        host.start()
+        runBlocking { withTimeout(10_000) { host.state.first { it.ready } } }
+        PaneInput(host, "session:1", "block:a", scope).send(ByteArray(50_000) { 'x'.code.toByte() })
+        waitUntil("write") { writes.get() == 1 }
+        Thread.sleep(3_000)
+        assertEquals(0, rex.requests.count { it == "server.whoami" })
     }
 
     @Test

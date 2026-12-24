@@ -8,8 +8,8 @@ description: How an open pane goes from Rex's data stream to the screen and back
 The chain is `TerminalStream` (`:rex`) → `OpenPane` → `GhosttyTerminalSession` (the
 `:ghostty` emulator) → the `GhosttyTerminal` composable, which draws it. The key bar sends keys
 through the composable's `GhosttyTerminalState`. One `TerminalViewModel` belongs to one terminal
-screen and holds an `OpenPane` for each pane the screen shows. A phone shows one pane at a time and
-can switch panes. A wide screen shows every pane of the tab at once (see "A wide screen").
+screen and holds an `OpenPane` for each pane the screen has open (see "Switching panes"). A phone
+shows one pane at a time and can switch panes. A wide screen shows every pane of the tab at once (see "A wide screen").
 
 ## Threads
 
@@ -26,13 +26,25 @@ can switch panes. A wide screen shows every pane of the tab at once (see "A wide
 
 ## Starting a stream
 
-1. `Event.Loading(bytes)` arrives while the snapshot downloads. A pane with long scrollback can
-   send tens of megabytes, and `GhosttyTerminalSession.restore` decodes a snapshot only in one
-   piece, so the whole snapshot must arrive first.
-2. `Event.Started(snapshot)`: `GhosttyTerminalSession.restore` decodes it. It returns null when
-   `:ghostty` cannot read Rex's snapshot format (see `terminal-rendering`). Rax then asks Rex
-   for the pane's `size` and for the screen as escape sequences: the pane's `format` method with
-   `format: vt` and the `extra_*` flags except the palette, which comes from the phone's theme.
+1. `Event.Loading(bytes)` arrives while the start of the snapshot downloads. `StreamParser` keeps
+   the snapshot only up to its READY record, which comes once the screens are in. A pane with long
+   scrollback or Kitty images can send a hundred megabytes and more, nearly all of it after READY.
+2. `Event.Started(snapshot)`: `GhosttyTerminalSession.restoreReady` decodes the part up to READY,
+   and the emulator shows the screen. The rest of the snapshot follows in `Event.History` parts,
+   which `feedHistory` adds as scrollback, newest first, up to `RESTORED_SCROLLBACK_BYTES` (16 MiB)
+   in `OpenPane`. The parser never keeps those parts, so neither the heap nor native memory holds
+   the whole snapshot. Meanwhile the pane is `PaneView.LoadingHistory`: live and taking keys, with
+   "Loading scrollback…" and the size so far in a card at the top. The pane's output comes after
+   the snapshot in the stream, so what the user types shows once the scrollback is in. The
+   emulator must keep its width until then, because Ghostty drops history pages made for another
+   width, and it does: its size changes only where the stream says, after the snapshot. A
+   snapshot without READY before FINISH comes whole and goes to `restore`. A head larger than
+   128 MiB, or a snapshot whose version Rax cannot read, is skipped to its end without being kept,
+   and none of its bytes reach the emulator. `Started` then comes at its end, with no snapshot.
+   `restoreReady` returns null when `:ghostty` cannot read Rex's snapshot format (see
+   `terminal-rendering`). Rax then asks Rex for the pane's `size` and for the screen as escape
+   sequences: the pane's `format` method with `format: vt` and the `extra_*` flags except the
+   palette, which comes from the phone's theme.
    A long screen comes in parts, read with `blob_read`. Rax reads the size again after the
    screen, and reads the screen again if the pane was resized in between. Rax makes the emulator
    at Rex's size, so the rows and the cursor land where they were, and feeds it the screen before
@@ -52,7 +64,8 @@ can switch panes. A wide screen shows every pane of the tab at once (see "A wide
 
 - Typing waits up to 15 s for the connection. Input that waited longer, or that Rex refused, is
   dropped, and Rax says so in a toast. A write whose answer was lost can have reached the pane,
-  so it does not count as dropped.
+  so it does not count as dropped. A write of up to 4096 characters, as typing is, with no
+  answer after 2 s makes the client check the connection, which replaces a silent one.
 - The emulator's transport sends typing through `PaneInput.send`. Rax makes its emulators with
   `repliesToProgram = false`, so they send only what the user types: Rex's own terminal answers
   terminal queries, and it sends the size (mode 2048) and colour scheme (mode 2031) reports
@@ -153,8 +166,22 @@ switch usually does, shows a blank terminal for a moment and no spinner that fla
 
 ## Switching panes
 
-`show(target)` with a different pane closes the old emulator first, so the old pane's screen never
-shows while the new one loads. When the shown pane closes (status `Closed`), the ViewModel moves to
+A screen keeps up to 4 panes open (`openPanes`): the ones it shows, then the panes shown last. A
+pane that is open but not shown keeps its emulator and its live stream, so switching back to it
+shows it at once, with no new snapshot, as Rex.app's own windows do. Only the shown panes take a
+snapshot, so the pane the user looks at gets the bandwidth. The stream of a pane that is not shown
+resumes after a dropped connection, but it ends when it still loads its screen or scrollback, or
+when Rex cannot resume it (`TerminalStream.Event.Stopped`). The pane then keeps its last screen, and
+a new stream opens when it shows. Only the shown panes count for the alerts. A pane the user switched
+away from stays owned for 5 s (`PaneOwnership.releaseSoon`), and is released then: a release and a
+take each change its columns, and its emulator rewraps the whole scrollback each time, so a quick
+switch back changes no size. Screens that leave or go out of sight release at once. A pane that is
+not shown and was released keeps Rex's size until it shows and the view sends the phone's. A new
+snapshot is also needed after the screen closes, and after it was out of sight for 30 s, when every
+open pane's stream ends.
+
+The terminal area draws only the shown pane, so the old pane's screen never shows while the new
+one loads. When the shown pane closes (status `Closed`), the ViewModel moves to
 another pane of the tab, or to another tab. It picks from the view it has, without the closed
 pane, because the view can still list that pane for a moment.
 
@@ -177,8 +204,8 @@ the tab at once. `tabPanes` and `tabBoxes` in `PaneLayout.kt` turn the tab's vie
 pane: the tiled layout, then the floating layers at their bounds, without minimized ones. A zoomed
 pane of the tiled layer fills it, and a zoomed floating pane shows alone, as in Rex's windows.
 
-- The ViewModel opens an `OpenPane` for each pane of the layout and closes the others as the
-  layout changes. Each has its own stream, emulator and size, and the phone owns all of them.
+- The ViewModel opens an `OpenPane` for each pane of the layout, and keeps panes shown before open
+  only up to the limit of 4. Each has its own stream, emulator and size, and the phone owns the shown ones.
 - The pane touched last gets the keys (`focus`). When that pane leaves the layout but stays in the
   tab, as while another pane is zoomed, the keys go to a pane that shows. A pane the tab does not
   list yet, such as one a split made a moment ago, opens without a place (`TabPanes.unplaced`), and

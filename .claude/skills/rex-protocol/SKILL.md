@@ -121,8 +121,10 @@ connected Rex cannot do.
 - `RexClient.check()`: a connection that is up must answer `server.whoami`, or send any other
   message, within 5 seconds, or it is dropped without a close frame and opened again at once, so
   it resumes. A network that went away without a word leaves a connection that looks open. Rax
-  checks when the app comes to the foreground, when the network changes, on Retry, and on pull to
-  refresh (`RexHost.refresh()`, which tries again at once when the connection is down). A check
+  checks when the app comes to the foreground, when the network changes, on Retry, on pull to
+  refresh (`RexHost.refresh()`, which tries again at once when the connection is down), and when
+  a `write` of up to 4096 characters has had no answer for 2 s, so a dead connection under typing is
+  replaced in about 7 s instead of 30 s. A larger write can need longer than that to go out. A check
   that is under way is joined, so checks do not pile up.
 - The control connection also checks by itself each time it has heard nothing for 25 s, or 120 s
   while Rax runs only in the background, so OkHttp sends no pings on it: OkHttp's ping interval
@@ -136,7 +138,11 @@ connected Rex cannot do.
    the control connection.
 2. Send HELLO: `0x01` and the 16-byte ticket.
 3. Read WELCOME (`0x81`, reconnect token, resume window, 64-bit nonce) or REJECT (`0x82`, reason).
-4. Then come stream bytes: a GHOSTSNP snapshot of the screen, then program output.
+4. Then come stream bytes: a GHOSTSNP snapshot of the screen, then program output. The snapshot
+   carries the whole scrollback and the pixels of any Kitty images, a hundred megabytes and more in
+   a busy pane, and Rex has no option to send less. Its screens end at the READY record, so Rax
+   shows them then and adds the rest as it arrives (see `pane-pipeline`). Rex compresses the data
+   connection when OkHttp offers it, though its docs say otherwise (`docs/rex-protocol.md` 1).
 
 Rex's own messages are mixed into the output as `ESC _ rex1;<nonce>;<json> ESC \` (resizes with
 their owner, `child_exited`, and others). The nonce is an unsigned 64-bit number, printed in the
@@ -206,7 +212,9 @@ the desktop gets its own size back.
 ## Input
 
 - Keys and text go through the pane's `write` method as a UTF-8 string, one call in flight, with
-  whatever was typed meanwhile joined into the next call. A call larger than the welcome's
+  whatever was typed meanwhile joined into the next call. Rex runs `write`s concurrently: on the
+  isolated server, 400 writes with 4 in flight arrived with 21 pairs swapped, so they cannot be
+  pipelined. A call larger than the welcome's
   `max_message_bytes` would close the connection, so a large paste goes out in parts, in order.
 - Writes, sizes and colours wait until the connection has attached the session
   (`HostState.canCall`). Before that, Rex refuses calls that name the session with `conflict`.

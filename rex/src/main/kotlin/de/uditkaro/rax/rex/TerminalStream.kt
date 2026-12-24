@@ -10,6 +10,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
@@ -32,18 +33,24 @@ import okio.ByteString.Companion.toByteString
  * To connect, it gets a ticket on the control connection, opens `/api/data` and does the
  * HELLO/WELCOME handshake. If the connection drops and Rex still has the stream, the stream
  * continues where it stopped. If Rex no longer has it, Rax opens a new stream, and that stream
- * starts with a new snapshot.
+ * starts with a new snapshot, unless [mayOpen] is false then: the flow ends with [Event.Stopped].
  */
 class TerminalStream(
     private val host: RexHost,
     val sessionId: String,
     val blockId: String,
+    private val mayOpen: () -> Boolean = { true },
 ) {
     sealed interface Event {
         /** The snapshot is still arriving; [bytes] have come so far. */
         data class Loading(val bytes: Long) : Event
-        /** A new stream began. Rebuild the emulator from [snapshot] (null: start blank). */
-        class Started(val snapshot: ByteArray?) : Event
+        /**
+         * A new stream began. Rebuild the emulator from [snapshot] (its parts null: start blank). Unless the snapshot
+         * is complete, its scrollback follows in [History] events, before any output.
+         */
+        class Started(val snapshot: StreamPart.Snapshot) : Event
+        /** More of the snapshot's scrollback; [StreamPart.History]. */
+        class History(val bytes: ByteArray, val last: Boolean) : Event
         /** Program output. [receivedAt] is when it arrived, on the [System.nanoTime] clock. */
         class Output(val bytes: ByteArray, val receivedAt: Long) : Event
         /**
@@ -58,6 +65,8 @@ class TerminalStream(
         data object Resumed : Event
         /** The pane closed. Nothing more will come. */
         data object Closed : Event
+        /** Rex no longer has the stream, and [mayOpen] allows no new one now. Nothing more will come. */
+        data object Stopped : Event
     }
 
     private class Handshake(val token: ByteArray, val nonce: Long)
@@ -73,6 +82,10 @@ class TerminalStream(
 
         while (isActive) {
             if (resume != null) host.client.state.first { it is RexClient.State.Connected } else host.state.first { it.canConnectData() }
+            if (resume == null && !mayOpen()) {
+                send(Event.Stopped)
+                return@channelFlow
+            }
             val hello: ByteArray = if (resume != null) {
                 ByteBuffer.allocate(25).order(ByteOrder.LITTLE_ENDIAN)
                     .put(0x02).put(resume.token).putLong(received).array()
@@ -195,7 +208,8 @@ class TerminalStream(
                                 if (part is StreamPart.Snapshot) started = true
                                 send(
                                     when (part) {
-                                        is StreamPart.Snapshot -> Event.Started(part.bytes)
+                                        is StreamPart.Snapshot -> Event.Started(part)
+                                        is StreamPart.History -> Event.History(part.bytes, part.last)
                                         is StreamPart.Output -> Event.Output(part.bytes, m.receivedAt)
                                         is StreamPart.Resize -> Event.Resize(part.columns, part.rows, part.owner, m.receivedAt)
                                         is StreamPart.Exited -> Event.Exited(part.code)
@@ -350,7 +364,22 @@ class PaneInput(
                 val parts = writeParts(text, (st.link as RexClient.State.Connected).welcome.maxMessageBytes - REQUEST_MARGIN)
                 for ((i, part) in parts.withIndex()) {
                     val sent = runCatching {
-                        host.client.callBlock(sessionId, blockId, "write", buildJsonObject { put("data", part) })
+                        coroutineScope {
+                            // A write that Rex leaves unanswered for long suggests a connection that died
+                            // without a word. A check replaces it in seconds, where the client's own wait
+                            // for quiet would take half a minute. A large paste can take longer than that to
+                            // go out on a slow network, and a check would wait behind it.
+                            val nudge = launch {
+                                if (part.length > TYPED_CHARS) return@launch
+                                delay(WRITE_CHECK_MS)
+                                host.client.check()
+                            }
+                            try {
+                                host.client.callBlock(sessionId, blockId, "write", buildJsonObject { put("data", part) })
+                            } finally {
+                                nudge.cancel()
+                            }
+                        }
                     }
                     // The rest of a paste without the part before it would be garbled. A write that went
                     // out and got no answer may have reached the pane, so it counts as dropped only when
@@ -423,6 +452,12 @@ class PaneInput(
 
 /** Room in a request for everything but the written text: the envelope, the method and the IDs. */
 private const val REQUEST_MARGIN = 4096
+
+/** How long a write waits for its answer before [PaneInput] checks the connection. */
+private const val WRITE_CHECK_MS = 2_000L
+
+/** The longest write that is small enough to go out at once on any network, as typing is. */
+private const val TYPED_CHARS = 4096
 
 /**
  * Splits [text] into parts whose JSON string form takes at most [maxBytes] bytes of UTF-8, so a
