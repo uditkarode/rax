@@ -525,7 +525,6 @@ class RexClient(
             // stop() or suspendConnection() ended the connection during the handshake.
             Problem.Closed(1006, "gone")
         }
-        conn.fail(RexException.connectionLost())
 
         var retry: Long? = null
         var silent = false
@@ -540,6 +539,9 @@ class RexClient(
             signalChannel.trySend(ClientSignal.Disconnected(problem))
             _state.value = State.Down(problem, retry, failed, (now - failingSince) / 1_000_000)
         }
+        // The state says that the connection is gone before its calls fail, so a caller that reacts to the failure,
+        // such as dropAndRetry, does not take the connection for one that is up.
+        conn.fail(RexException.connectionLost())
         // A connection that a check found silent is opened again at once.
         if (!stillCurrent || silent) return
         // retryNow() ends the wait.
